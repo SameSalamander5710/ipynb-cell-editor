@@ -60,7 +60,7 @@ The upload zip must have the skill folder at its root:
 cd skills && zip -r ipynb-cell-editor.zip ipynb-cell-editor
 ```
 
-**Skills CLI** (if you use it)
+**Skills CLI**
 
 ```bash
 npx skills add SameSalamander5710/ipynb-cell-editor
