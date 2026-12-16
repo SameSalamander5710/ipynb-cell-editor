@@ -30,6 +30,8 @@ With `list`, the agent sees this:
 
 It then reads only the cell it needs: `read --index 5` returns 33 characters. `clear-outputs` shrinks the example file from 2.1 MB to 2.5 KB, which keeps git diffs small.
 
+The example notebook is in [`examples/`](examples/sales-analysis.ipynb). [`examples/before-after.md`](examples/before-after.md) has the exact commands, a per-cell size breakdown, and a full editing session.
+
 ## What it can do
 
 | Command         | What it does                                              |
@@ -127,9 +129,10 @@ Not built for:
 - **Undo.** Edits are saved straight to the file, so work in a git repo.
 - **Notebook formats older than nbformat 4.**
 
-Two things to know when editing:
+Three things to know when editing:
 
 - Cells are addressed by index, and indexes shift after an `insert` or `delete`. Run `list` again before the next edit.
+- `edit` changes a cell's source only. The cell keeps its old outputs, which are now stale, until you re-execute the notebook or run `clear-outputs`.
 - Saving rewrites the file with 2-space JSON indentation. The first save of a notebook formatted differently can produce a larger git diff.
 
 ## Repository layout
@@ -139,6 +142,9 @@ skills/
 └── ipynb-cell-editor/
     ├── SKILL.md              # instructions the agent reads
     └── scripts/nb_tool.py    # the helper CLI
+examples/
+├── sales-analysis.ipynb      # executed example notebook (about 2 MB)
+└── before-after.md           # exact commands and measurements
 tests/test_nb_tool.py         # unit tests
 ```
 
