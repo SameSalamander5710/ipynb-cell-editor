@@ -18,14 +18,80 @@ def format_source(text: str) -> list[str]:
     return [line + "\n" for line in lines[:-1]] + [lines[-1]]
 
 
+def new_nb() -> dict:
+    """Return an empty, valid nbformat 4.5 notebook."""
+    return {
+        "cells": [],
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+            "language_info": {"name": "python"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+
+
 def load_nb(path: Path) -> dict:
+    """Load a notebook, handling files that exist but are not yet valid.
+
+    A blank file (e.g. an empty file renamed to .ipynb, or one created with
+    `touch` / `New-Item`) is treated as an empty notebook; the next save turns
+    it into a valid one. Anything else that is not a notebook (invalid JSON,
+    wrong top-level shape) gives a one-line error and the file is left alone.
+    """
     if not path.exists():
         sys.exit(f"Error: File '{path}' not found.")
-    with path.open("r", encoding="utf-8") as f:
-        return json.load(f)
+    if path.is_dir():
+        sys.exit(f"Error: '{path}' is a directory, not a notebook file.")
+
+    data = path.read_bytes()
+    # PowerShell's `echo "" > file` writes UTF-16 with a BOM; other tools add a UTF-8 BOM.
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError:
+        sys.exit(f"Error: '{path}' is not a text file (cannot decode as {encoding}), so it is not a notebook.")
+
+    if not text.strip():
+        print(
+            f"Note: '{path}' is empty, so it is not a valid notebook yet. "
+            "Treating it as an empty notebook; the first write will initialize it.",
+            file=sys.stderr,
+        )
+        return new_nb()
+
+    try:
+        nb = json.loads(text)
+    except json.JSONDecodeError as e:
+        sys.exit(
+            f"Error: '{path}' is not valid JSON ({e.msg} at line {e.lineno}, column {e.colno}), "
+            "so it is not a valid notebook. The file was not modified."
+        )
+    if not isinstance(nb, dict) or not isinstance(nb.get("cells", []), list):
+        sys.exit(
+            f"Error: '{path}' is valid JSON but not a notebook "
+            "(expected an object with a 'cells' list). The file was not modified."
+        )
+    return nb
+
+
+def check_index(index: int, cells: list) -> None:
+    if not cells:
+        sys.exit("Error: The notebook has no cells.")
+    if not (0 <= index < len(cells)):
+        sys.exit(f"Error: Index {index} out of range (0..{len(cells) - 1}).")
 
 
 def save_nb(path: Path, nb: dict) -> None:
+    # Fill in any top-level keys a hand-made or partial file lacks.
+    defaults = new_nb()
+    for key in ("metadata", "nbformat", "nbformat_minor"):
+        nb.setdefault(key, defaults[key])
+    nb.setdefault("cells", [])
     with path.open("w", encoding="utf-8") as f:
         json.dump(nb, f, indent=2, ensure_ascii=False)
         f.write("\n")
@@ -67,20 +133,7 @@ def set_cell_type(cell: dict, cell_type: str) -> None:
 
 def cmd_init(args):
     path = Path(args.notebook)
-    nb = {
-        "cells": [],
-        "metadata": {
-            "kernelspec": {
-                "display_name": "Python 3",
-                "language": "python",
-                "name": "python3",
-            },
-            "language_info": {"name": "python"},
-        },
-        "nbformat": 4,
-        "nbformat_minor": 5,
-    }
-    save_nb(path, nb)
+    save_nb(path, new_nb())
     print(f"Initialized empty notebook at {path}")
 
 
@@ -103,8 +156,7 @@ def cmd_read(args):
     nb = load_nb(Path(args.notebook))
     cells = nb.get("cells", [])
     if args.index is not None:
-        if not (0 <= args.index < len(cells)):
-            sys.exit(f"Error: Index {args.index} out of range (0..{len(cells)-1}).")
+        check_index(args.index, cells)
         print("".join(cells[args.index].get("source", [])))
         return
 
@@ -119,8 +171,7 @@ def cmd_edit(args):
     path = Path(args.notebook)
     nb = load_nb(path)
     cells = nb.get("cells", [])
-    if not (0 <= args.index < len(cells)):
-        sys.exit(f"Error: Index {args.index} out of range (0..{len(cells)-1}).")
+    check_index(args.index, cells)
     content = get_content(args)
     cells[args.index]["source"] = format_source(content)
     if args.type:
@@ -153,8 +204,7 @@ def cmd_delete(args):
     path = Path(args.notebook)
     nb = load_nb(path)
     cells = nb.get("cells", [])
-    if not (0 <= args.index < len(cells)):
-        sys.exit(f"Error: Index {args.index} out of range (0..{len(cells)-1}).")
+    check_index(args.index, cells)
     removed = cells.pop(args.index)
     save_nb(path, nb)
     print(f"Deleted {removed.get('cell_type')} cell [{args.index}] from {path}")

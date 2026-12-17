@@ -100,5 +100,108 @@ class NbToolTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
 
 
+class BlankOrInvalidFileTests(unittest.TestCase):
+    """Files that exist with an .ipynb name but are not (yet) valid notebooks."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.nb = Path(self.tmp.name) / "blank.ipynb"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def assertNoTraceback(self, proc):
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_empty_file_list_and_read(self):
+        self.nb.write_bytes(b"")
+        proc = run(self.nb, "list")
+        self.assertIn("(empty notebook)", proc.stdout)
+        self.assertNoTraceback(proc)
+        proc = run(self.nb, "read")
+        self.assertNoTraceback(proc)
+        # read-only commands must not modify the file
+        self.assertEqual(self.nb.read_bytes(), b"")
+
+    def test_whitespace_only_file(self):
+        self.nb.write_text("  \n\n", encoding="utf-8")
+        self.assertIn("(empty notebook)", run(self.nb, "list").stdout)
+
+    def test_empty_file_append_initializes_valid_notebook(self):
+        self.nb.write_bytes(b"")
+        run(self.nb, "append", "--content", "x = 1")
+        nb = json.loads(self.nb.read_text(encoding="utf-8"))
+        self.assertEqual((nb["nbformat"], nb["nbformat_minor"]), (4, 5))
+        self.assertEqual(len(nb["cells"]), 1)
+        self.assertIn("kernelspec", nb["metadata"])
+
+    def test_empty_file_insert_and_init(self):
+        self.nb.write_bytes(b"")
+        run(self.nb, "insert", "--index", "0", "--content", "a")
+        self.assertEqual(len(json.loads(self.nb.read_text(encoding="utf-8"))["cells"]), 1)
+        self.nb.write_bytes(b"")
+        run(self.nb, "init")
+        self.assertEqual(json.loads(self.nb.read_text(encoding="utf-8"))["cells"], [])
+
+    def test_empty_file_index_commands_report_no_cells(self):
+        self.nb.write_bytes(b"")
+        for cmd in (("read", "--index", "0"), ("delete", "--index", "0"), ("edit", "--index", "0", "--content", "x")):
+            proc = run(self.nb, *cmd, check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("no cells", proc.stderr)
+            self.assertNoTraceback(proc)
+        self.assertEqual(self.nb.read_bytes(), b"")
+
+    def test_utf16_bom_blank_file(self):
+        # What PowerShell's `echo "" > file.ipynb` produces.
+        self.nb.write_bytes("\n".encode("utf-16"))
+        self.assertIn("(empty notebook)", run(self.nb, "list").stdout)
+        run(self.nb, "append", "--content", "x")
+        self.assertEqual(len(json.loads(self.nb.read_text(encoding="utf-8"))["cells"]), 1)
+
+    def test_utf8_bom_notebook(self):
+        self.nb.write_bytes(b"\xef\xbb\xbf" + json.dumps({"cells": [], "nbformat": 4, "nbformat_minor": 5, "metadata": {}}).encode())
+        self.assertIn("(empty notebook)", run(self.nb, "list").stdout)
+
+    def test_minimal_json_object_gets_defaults_on_save(self):
+        self.nb.write_text("{}", encoding="utf-8")
+        run(self.nb, "append", "--content", "x")
+        nb = json.loads(self.nb.read_text(encoding="utf-8"))
+        self.assertEqual(nb["nbformat"], 4)
+        self.assertIn("metadata", nb)
+        self.assertEqual(len(nb["cells"]), 1)
+
+    def test_invalid_json_errors_cleanly_and_is_not_overwritten(self):
+        garbage = "this is not json"
+        self.nb.write_text(garbage, encoding="utf-8")
+        for cmd in (("list",), ("read",), ("append", "--content", "x")):
+            proc = run(self.nb, *cmd, check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("not valid JSON", proc.stderr)
+            self.assertNoTraceback(proc)
+        self.assertEqual(self.nb.read_text(encoding="utf-8"), garbage)
+
+    def test_wrong_json_shape_errors_cleanly(self):
+        for payload in ("[]", "42", '{"cells": "nope"}'):
+            self.nb.write_text(payload, encoding="utf-8")
+            proc = run(self.nb, "list", check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("not a notebook", proc.stderr)
+            self.assertNoTraceback(proc)
+            self.assertEqual(self.nb.read_text(encoding="utf-8"), payload)
+
+    def test_binary_file_errors_cleanly(self):
+        self.nb.write_bytes(b"\x80\x81\x82\xff\xfe\x00")
+        proc = run(self.nb, "list", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNoTraceback(proc)
+
+    def test_directory_errors_cleanly(self):
+        self.nb.mkdir()
+        proc = run(self.nb, "list", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNoTraceback(proc)
+
+
 if __name__ == "__main__":
     unittest.main()

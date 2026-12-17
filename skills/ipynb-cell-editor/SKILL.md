@@ -62,6 +62,7 @@ jupyter nbconvert --to notebook --execute --inplace notebook.ipynb   # run it (n
 
 ## Gotchas
 
+- **Blank or invalid `.ipynb` files.** An empty (or whitespace-only) file, such as one created with `touch` or renamed to `.ipynb`, is not a valid notebook yet. The tool treats it as an empty notebook: `list` and `read` report that it is empty and change nothing, and the first `append` or `insert` (or `init`) turns it into a valid notebook. If the file has content that is not valid notebook JSON, the tool reports an error and leaves the file untouched. Tell the user rather than overwriting it with `init`.
 - **Indexes shift.** After an insert or delete, run `list` again. When deleting several cells, go from the highest index down.
 - **Editing does not refresh outputs.** `edit` changes the source only. The cell keeps its old output and execution count, which are now stale. Tell the user, or re-execute the notebook if they want fresh results.
 - **You cannot see outputs with this tool.** To learn what a cell produces, run its code yourself in a script or a fresh kernel. Do not try to read the stored output from the JSON.
