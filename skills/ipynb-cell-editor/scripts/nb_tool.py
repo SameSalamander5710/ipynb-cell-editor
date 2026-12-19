@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -143,13 +144,21 @@ def cmd_list(args):
     if not cells:
         print("(empty notebook)")
         return
+    failed = []
     for i, c in enumerate(cells):
         ctype = c.get("cell_type", "unknown")
         cid = c.get("id", "-")
         src = "".join(c.get("source", [])).strip().replace("\n", " \\n ")
         preview = (src[:70] + "...") if len(src) > 70 else src
-        out_count = len(c.get("outputs", [])) if ctype == "code" else "-"
-        print(f"[{i}] {ctype:<8} (id={cid}, outputs={out_count}): {preview}")
+        out_count = len(c.get("outputs") or []) if ctype == "code" else "-"
+        meta = f"id={cid}, outputs={out_count}"
+        err = first_error_name(c) if ctype == "code" else None
+        if err:
+            meta += f", ERROR={err}"
+            failed.append(i)
+        print(f"[{i}] {ctype:<8} ({meta}): {preview}")
+    if failed:
+        print(f"! {len(failed)} cell(s) have a stored error: {failed}. Show them with: read-outputs --errors-only")
 
 
 def cmd_read(args):
@@ -165,6 +174,262 @@ def cmd_read(args):
     ]
     sep = "\n\n# " + "-" * 40 + "\n\n"
     print(sep.join("".join(c.get("source", [])) for c in filtered))
+
+
+# --------------------------------------------------------------------------
+# Reading stored cell outputs
+#
+# Only text is ever printed. Images, HTML and every other rich MIME type are
+# replaced by a one-line placeholder, so a plot or a big table cannot flood the
+# caller's context.
+# --------------------------------------------------------------------------
+
+DEFAULT_MAX_CHARS = 2000
+
+# CSI sequences (colors, cursor moves) and OSC sequences (terminal hyperlinks).
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def as_text(value) -> str:
+    """nbformat stores text either as one string or as a list of lines."""
+    if isinstance(value, list):
+        return "".join(str(v) for v in value)
+    return "" if value is None else str(value)
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def collapse_carriage_returns(text: str) -> str:
+    """Keep only the final state of each line, like a terminal would.
+
+    Progress bars (tqdm and friends) rewrite one line many times with `\\r`.
+    Stored as-is, a single bar can be thousands of characters.
+    """
+    lines = text.split("\n")
+    return "\n".join(line.rstrip("\r").split("\r")[-1] for line in lines)
+
+
+def truncate(text: str, max_chars: int, head_fraction: float = 0.5) -> str:
+    """Cut text to about max_chars, keeping the start and the end.
+
+    The end matters most for tracebacks (the actual error) and for logs (the
+    final result), so both ends are kept and the middle is dropped.
+    head_fraction is the share of the budget given to the start.
+    max_chars == 0 means no limit.
+    """
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    head_n = int(max_chars * head_fraction)
+    head, tail = text[:head_n], text[len(text) - (max_chars - head_n):]
+    # Cut between lines where possible, so no line is sliced in half.
+    if "\n" in head:
+        head = head[: head.rindex("\n")]
+    if "\n" in tail:
+        tail = tail[tail.index("\n") + 1:]
+    omitted = len(text) - len(head) - len(tail)
+    return f"{head}\n[... {omitted} characters truncated ...]\n{tail}"
+
+
+def human_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def payload_size(value) -> int:
+    if isinstance(value, (str, list)):
+        return len(as_text(value))
+    return len(json.dumps(value, ensure_ascii=False))
+
+
+def merge_streams(outputs: list) -> list:
+    """Join consecutive stream outputs with the same name (stdout/stderr).
+
+    Jupyter usually does this itself, but notebooks written by other tools
+    often store one output per print() call.
+    """
+    merged: list = []
+    for out in outputs:
+        if not isinstance(out, dict):
+            continue
+        prev = merged[-1] if merged else None
+        if (
+            out.get("output_type") == "stream"
+            and prev is not None
+            and prev.get("output_type") == "stream"
+            and prev.get("name") == out.get("name")
+        ):
+            prev["text"] = as_text(prev.get("text")) + as_text(out.get("text"))
+        else:
+            merged.append(dict(out))
+    return merged
+
+
+def clean_block(text: str, max_chars: int, head_fraction: float = 0.5) -> str:
+    return truncate(strip_ansi(text).rstrip(), max_chars, head_fraction)
+
+
+# A traceback frame that lives in the notebook itself (the user's own code), in
+# the formats used by current and older IPython / ipykernel releases.
+CELL_FRAME_RE = re.compile(
+    r"^\s*(Cell In ?\[\d+\]|Input In \[\d+\]|<ipython-input-\d+|\S*ipykernel_\d+/\d+\.py)",
+    re.MULTILINE,
+)
+
+
+def trim_traceback(text: str, max_chars: int) -> str:
+    """Shorten a traceback, protecting the frames from the notebook's own cells.
+
+    A long library traceback (pandas, sklearn, torch) buries the one frame the
+    reader can act on, the line of the user's own cell, in the middle, where a
+    plain head/tail cut would remove it. So when the text is over budget and
+    contains notebook-cell frames, those blocks and the final block (the
+    exception line) are always kept. The remaining budget goes to the library
+    blocks closest to the error, and the rest are replaced by a marker.
+    Whatever still does not fit is cut head/tail, favouring the end.
+    """
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    blocks = text.split("\n\n")
+    last = len(blocks) - 1
+    protected = {i for i, b in enumerate(blocks) if CELL_FRAME_RE.search(b)}
+    if protected:
+        protected.add(last)
+
+        def render(chosen: set) -> str:
+            out, skipped = [], 0
+            for i, block in enumerate(blocks):
+                if i in chosen:
+                    if skipped:
+                        out.append(f"[... {skipped} library traceback block(s) omitted ...]")
+                        skipped = 0
+                    out.append(block)
+                else:
+                    skipped += 1
+            if skipped:
+                out.append(f"[... {skipped} library traceback block(s) omitted ...]")
+            return "\n\n".join(out)
+
+        chosen, added = set(protected), []
+        budget = max_chars - sum(len(blocks[i]) + 2 for i in chosen)
+        for i in range(last, -1, -1):  # nearest the error first
+            if i not in chosen and len(blocks[i]) + 2 <= budget:
+                chosen.add(i)
+                added.append(i)
+                budget -= len(blocks[i]) + 2
+        text = render(chosen)
+        while added and len(text) > max_chars:  # the omitted-markers took some room
+            chosen.discard(added.pop())
+            text = render(chosen)
+    return truncate(text, max_chars, 0.25)
+
+
+def error_outputs(cell: dict) -> list:
+    return [
+        o for o in cell.get("outputs") or []
+        if isinstance(o, dict) and o.get("output_type") == "error"
+    ]
+
+
+def first_error_name(cell: dict):
+    """Exception class name of the cell's stored error, or None."""
+    errs = error_outputs(cell)
+    return (as_text(errs[0].get("ename")) or "Error") if errs else None
+
+
+def format_output(out: dict, max_chars: int) -> str:
+    """Render one output as a short header line plus its text, or placeholders."""
+    otype = out.get("output_type")
+
+    if otype == "stream":
+        text = collapse_carriage_returns(strip_ansi(as_text(out.get("text"))))
+        return f"--- stream ({out.get('name', 'stdout')}) ---\n{clean_block(text, max_chars)}"
+
+    if otype == "error":
+        ename = as_text(out.get("ename")) or "Error"
+        evalue = strip_ansi(as_text(out.get("evalue")))
+        first, *more = evalue.splitlines() or [""]
+        # Keep the header on one line; a multi-line message is in the body.
+        label = f"{ename}: {first}" if first else ename
+        if more:
+            label += f" (+{len(more)} more lines)"
+        header = f"--- error: {truncate(label, max_chars)} ---"
+        # A traceback's last frames and final line matter most: favour the tail.
+        trace = trim_traceback(strip_ansi("\n".join(as_text(t) for t in out.get("traceback") or [])).rstrip(), max_chars)
+        if not trace and more:
+            trace = clean_block(evalue, max_chars)
+        return f"{header}\n{trace}" if trace else header
+
+    if otype in ("execute_result", "display_data"):
+        count = out.get("execution_count")
+        header = f"--- {otype}" + (f" (Out[{count}])" if otype == "execute_result" and count is not None else "") + " ---"
+        data = out.get("data")
+        data = data if isinstance(data, dict) else {}
+        lines = []
+        has_plain = "text/plain" in data
+        if has_plain:
+            lines.append(clean_block(as_text(data["text/plain"]), max_chars))
+        for mime, value in data.items():
+            if mime == "text/plain":
+                continue
+            note = f"[Omitted {mime} output (~{human_size(payload_size(value))})"
+            if mime == "text/html" and has_plain:
+                note += " - use text/plain"
+            elif not has_plain:
+                note += "; no text/plain available"
+            lines.append(note + "]")
+        if not lines:
+            lines.append("(no data)")
+        return header + "\n" + "\n".join(lines)
+
+    return f"--- {otype or 'unknown'} ---\n[Omitted output of unrecognized type]"
+
+
+def format_cell_outputs(index: int, cell: dict, max_chars: int, errors_only: bool = False) -> str:
+    outputs = error_outputs(cell) if errors_only else merge_streams(cell.get("outputs") or [])
+    count = cell.get("execution_count")
+    header = f"=== Cell [{index}] (id={cell.get('id', '-')}, execution_count={count if count is not None else '-'}) ==="
+    if not outputs:
+        note = "(no stored outputs; the cell has not been run, or its outputs were cleared)" if count is None else "(no stored outputs)"
+        return f"{header}\n{note}"
+    return header + "\n" + "\n".join(format_output(o, max_chars) for o in outputs)
+
+
+def cmd_read_outputs(args):
+    if args.max_chars < 0:
+        sys.exit("Error: --max-chars must be 0 (no limit) or a positive number.")
+    nb = load_nb(Path(args.notebook))
+    cells = nb.get("cells", [])
+
+    if args.index is not None:
+        check_index(args.index, cells)
+        cell = cells[args.index]
+        if cell.get("cell_type") != "code":
+            print(f"Cell [{args.index}] is a {cell.get('cell_type', 'unknown')} cell; only code cells have outputs.")
+        elif args.errors_only and not error_outputs(cell):
+            print(f"Cell [{args.index}] has no stored error.")
+        else:
+            print(format_cell_outputs(args.index, cell, args.max_chars, args.errors_only))
+        return
+
+    def selected(c: dict) -> bool:
+        if c.get("cell_type") != "code":
+            return False
+        return bool(error_outputs(c)) if args.errors_only else bool(c.get("outputs"))
+
+    blocks = [
+        format_cell_outputs(i, c, args.max_chars, args.errors_only)
+        for i, c in enumerate(cells)
+        if selected(c)
+    ]
+    if blocks:
+        print("\n\n".join(blocks))
+    else:
+        print("(no stored errors in any code cell)" if args.errors_only else "(no stored outputs in any code cell)")
 
 
 def cmd_edit(args):
@@ -242,6 +507,24 @@ def main():
     p_read.add_argument("--index", type=int, help="Read a single cell by index")
     p_read.add_argument("--type", choices=["code", "markdown", "raw"], help="Filter by cell type")
     p_read.set_defaults(func=cmd_read)
+
+    p_out = sub.add_parser(
+        "read-outputs",
+        help="Print stored outputs as text (images and HTML are omitted)",
+    )
+    p_out.add_argument("--index", type=int, help="Read outputs of a single cell (default: all code cells with outputs)")
+    p_out.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_MAX_CHARS,
+        help=f"Truncate each output to about this many characters; 0 = no limit (default: {DEFAULT_MAX_CHARS})",
+    )
+    p_out.add_argument(
+        "--errors-only",
+        action="store_true",
+        help="Show only error outputs (name, message, traceback); skip prints and results",
+    )
+    p_out.set_defaults(func=cmd_read_outputs)
 
     for name, fn, has_idx in [
         ("edit", cmd_edit, True),

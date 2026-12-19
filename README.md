@@ -10,25 +10,26 @@ An executed notebook stores every plot as base64 and every table as HTML, all in
 
 ## Before / after
 
-Measured on an example notebook with 12 cells (5 matplotlib figures and one 300-row HTML table):
+Measured on an example notebook with 13 cells (5 matplotlib figures, one 300-row HTML table, and a failed last cell):
 
 | | Raw `cat notebook.ipynb` | `nb_tool.py notebook.ipynb list` |
 | --- | --- | --- |
-| Output size | **2,076,248 characters** (about 2 MB) | **872 characters** |
-| What the agent sees | Base64 image data and HTML table markup | One line per cell: index, type, ID, output count, preview |
+| Output size | **2,082,141 characters** (about 2 MB) | **1,084 characters** |
+| What the agent sees | Base64 image data and HTML table markup | One line per cell: index, type, ID, output count, an `ERROR=` marker for failed cells, preview |
 
-With `list`, the agent sees this:
+With `list`, the agent sees this (middle lines left out):
 
 ```
 [0] markdown (id=5d191af6, outputs=-): # Sales analysis \n Exploratory notebook.
 [1] code     (id=0dcb2193, outputs=0): import pandas as pd \n import matplotlib.pyplot as plt
 [2] code     (id=0d34f668, outputs=0): df = pd.read_csv('sales.csv') \n df.shape
 [3] code     (id=b39ae196, outputs=1): df.head(300)
-[5] code     (id=af524c39, outputs=1): plot_distribution(df, 'revenue')
 ...
+[12] code     (id=6e1956f2, outputs=1, ERROR=KeyError): df['revenue_per_unit'] = df['revenue'] / df['unit'] \n df['revenue_per...
+! 1 cell(s) have a stored error: [12]. Show them with: read-outputs --errors-only
 ```
 
-It then reads only the cell it needs: `read --index 5` returns 33 characters. `clear-outputs` shrinks the example file from 2.1 MB to 2.5 KB, which keeps git diffs small.
+It then reads only the cell it needs: `read --index 5` returns 33 characters. `clear-outputs` shrinks the example file from 2.1 MB to 2.9 KB, which keeps git diffs small.
 
 The example notebook is in [`examples/`](examples/sales-analysis.ipynb). [`examples/before-after.md`](examples/before-after.md) has the exact commands, a per-cell size breakdown, and a full editing session.
 
@@ -37,15 +38,16 @@ The example notebook is in [`examples/`](examples/sales-analysis.ipynb). [`examp
 | Command         | What it does                                              |
 | --------------- | --------------------------------------------------------- |
 | `init`          | Create a new empty notebook                               |
-| `list`          | Show every cell: index, type, ID, output count, preview   |
+| `list`          | Show every cell: index, type, ID, outputs, errors, preview |
 | `read`          | Print one cell (`--index`) or all cells of a `--type`     |
+| `read-outputs`  | Print stored outputs as text; `--errors-only` for failures |
 | `edit`          | Replace a cell's source (and optionally change its type)  |
 | `append`        | Add a cell at the end                                     |
 | `insert`        | Add a cell at a given index                               |
 | `delete`        | Remove a cell                                             |
 | `clear-outputs` | Strip all outputs and execution counts                    |
 
-Cell content can be passed with `--content`, `--file`, or `--stdin`. The script needs Python 3.9 or newer. New cells get unique IDs, so the notebooks stay valid for nbformat 4.5.
+Cell content can be passed with `--content`, `--file`, or `--stdin`. `read-outputs` takes an optional `--index`, `--errors-only`, and a `--max-chars` limit (default 2000 per output, `0` for no limit). The script needs Python 3.9 or newer. New cells get unique IDs, so the notebooks stay valid for nbformat 4.5.
 
 ## Installation
 
@@ -102,6 +104,9 @@ Once installed, the agent uses the skill whenever a task involves an `.ipynb` fi
 Summarize what each cell in analysis.ipynb does
 Add a markdown heading before cell 3
 Fix the bug in the data-loading cell
+Why does cell 4 in analysis.ipynb raise an error?
+What did the last run of the training cell print?
+Which cells failed in the last run, and why?
 Clear the outputs before I commit
 Create a new notebook that loads sales.csv and plots revenue by month
 ```
@@ -125,14 +130,14 @@ Built for: reading, inspecting and editing the cells of notebook files from an A
 Not built for:
 
 - **Running code.** The script doesn't manage a kernel. To execute a notebook, use `jupyter nbconvert --to notebook --execute --inplace notebook.ipynb`.
-- **Viewing outputs.** `list` shows how many outputs a cell has, and `read` prints only cell source. To see plots and tables, open the notebook in Jupyter.
+- **Viewing plots and rich tables.** `read-outputs` returns text only. Images and HTML are replaced by placeholders, so the agent cannot see a chart. To see plots and styled tables, open the notebook in Jupyter.
 - **Undo.** Edits are saved straight to the file, so work in a git repo.
 - **Notebook formats older than nbformat 4.**
 
 Three things to know when editing:
 
 - Cells are addressed by index, and indexes shift after an `insert` or `delete`. Run `list` again before the next edit.
-- `edit` changes a cell's source only. The cell keeps its old outputs, which are now stale, until you re-execute the notebook or run `clear-outputs`.
+- `edit` changes a cell's source only. The cell keeps its old outputs, which are now stale (`read-outputs` still shows them, and an `ERROR=` marker stays in `list`), until you re-execute the notebook or run `clear-outputs`.
 - Saving rewrites the file with 2-space JSON indentation. The first save of a notebook formatted differently can produce a larger git diff.
 
 ## Repository layout
@@ -143,9 +148,13 @@ skills/
     ├── SKILL.md              # instructions the agent reads
     └── scripts/nb_tool.py    # the helper CLI
 examples/
-├── sales-analysis.ipynb      # executed example notebook (about 2 MB)
+├── sales-analysis.ipynb      # executed example notebook (about 2 MB), ends in a failed cell
 └── before-after.md           # exact commands and measurements
-tests/test_nb_tool.py         # unit tests
+tests/
+├── test_nb_tool.py           # unit tests
+└── fixtures/
+    ├── failing-run.ipynb          # a deliberately broken notebook, executed by a real kernel
+    └── build_failing_notebook.py  # regenerates it (needs nbconvert and ipykernel)
 ```
 
 ## Development
@@ -153,6 +162,8 @@ tests/test_nb_tool.py         # unit tests
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+The tests need only the standard library. They include checks against `tests/fixtures/failing-run.ipynb`, a notebook with seven kinds of failure that was executed by a real Jupyter kernel, so the error handling is tested on genuine tracebacks. If `nbconvert` and `ipykernel` are installed (`pip install nbconvert ipykernel`), the same checks also run against a freshly executed copy; otherwise those tests are skipped. To regenerate the fixture after changing the build script, run `python tests/fixtures/build_failing_notebook.py tests/fixtures/failing-run.ipynb`.
 
 ## License
 
